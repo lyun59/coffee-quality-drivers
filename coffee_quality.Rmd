@@ -1,0 +1,1066 @@
+---
+title: "What Drives Coffee Quality?"
+subtitle: "A multi-factor look at the cupping scores of 1,338 CQI-graded coffees"
+author: "Pei-Yun (Doris) Lee"
+date: "Course project, spring 2025 · revised December 2026"
+output:
+  html_document:
+    theme: darkly
+    highlight: monochrome
+    df_print: paged
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: true
+    code_folding: hide
+    css: style.css
+  github_document:
+    toc: true
+    toc_depth: 2
+    df_print: kable
+    html_preview: false
+editor_options:
+  chunk_output_type: console
+---
+
+```{r setup, include = FALSE}
+# One source, two reports: an HTML report with folded code, and a GitHub
+# markdown report with the code hidden and figures saved as PNG files.
+is_gfm <- identical(knitr::pandoc_to(), "gfm")
+knitr::opts_chunk$set(
+  echo = !is_gfm, collapse = TRUE, comment = "",
+  class.output = if (!is_gfm) "codeout",
+  message = FALSE, warning = FALSE,
+  fig.width = 9, fig.height = 5, dpi = 144, out.width = "100%"
+)
+```
+
+```{r packages}
+library(tidyverse)   # dplyr, tidyr, ggplot2, readr, forcats, stringr, purrr
+library(tidytext)    # reorder_within(), scale_y_reordered()
+library(patchwork)   # stack ggplots with /
+library(scales)      # percent and comma labels
+library(broom)       # tidy(), glance()
+library(ggfortify)   # autoplot() for regression diagnostics
+library(data.table)  # KPI tables
+
+# Chart colors: a colorblind-checked categorical order, a one-hue blue ramp
+# for magnitude, and gray inks for text and de-emphasis.
+pal   <- c(blue = "#257de0", orange = "#f47230", aqua = "#00b894",
+           yellow = "#f2a600", magenta = "#ee7fac")
+blues <- c(`100` = "#cce3fd", `250` = "#84b9f3", `400` = "#338ced",
+           `550` = "#1b64be", `700` = "#0e3d7e")
+ink   <- c(primary = "#191919", secondary = "#666666", muted = "#b3b3b3",
+           grid = "#e7e7e7")
+
+theme_set(
+  theme_minimal(base_size = 12) +
+    theme(plot.background      = element_rect(fill = "white", colour = NA),
+          panel.grid.major     = element_line(colour = ink[["grid"]], linewidth = 0.3),
+          panel.grid.minor     = element_blank(),
+          axis.text            = element_text(colour = ink[["secondary"]]),
+          axis.title           = element_text(colour = ink[["secondary"]]),
+          plot.title           = element_text(colour = ink[["primary"]], face = "bold"),
+          plot.subtitle        = element_text(colour = ink[["secondary"]]),
+          plot.caption         = element_text(colour = ink[["secondary"]], hjust = 0),
+          strip.text           = element_text(colour = ink[["primary"]], face = "bold", hjust = 0),
+          legend.title         = element_text(colour = ink[["secondary"]]),
+          legend.text          = element_text(colour = ink[["primary"]]),
+          legend.position      = "top",
+          legend.justification = "left",
+          plot.title.position  = "plot",
+          plot.margin          = margin(8, 18, 8, 8))
+)
+
+# Display helpers: round model tables, and print small p-values as "< 0.001"
+tidy_table <- function(df) {
+  df |>
+    mutate(across(where(is.double) & !any_of("p.value"), ~ signif(.x, 3)),
+           across(any_of("p.value"), ~ format.pval(.x, digits = 2, eps = 0.001)))
+}
+fmt_p <- function(p) if (p < 0.001) "< 0.001" else paste("=", signif(p, 2))
+fmt_num <- function(x, digits = 1) sub("^-", "−", formatC(x, format = "f", digits = digits))
+```
+
+# Summary
+
+The Coffee Quality Institute (CQI) grades coffee by *cupping*: a licensed taster scores ten attributes of the brewed coffee, and the ten scores add up to a total out of 100. This report uses 1,339 CQI-graded samples, published as a TidyTuesday dataset, to ask which recorded factors move that total: origin, altitude, processing method, variety and green-bean defects.
+
+- **Origin matters most, and most of the variation is unexplained.** On held-out data, country alone explains about 13% of the variation in the total score of Arabica coffees. Altitude, processing method, variety, defect count and moisture together raise that to about 18%.
+- **Processing method barely matters.** It explains about 1% of the total score. Washed coffees are not more acidic than naturals, and they are slightly *sweeter*, the reverse of the common belief.
+- **Altitude helps, mostly at the top.** The total rises about 0.7 points for each doubling of altitude. Holding country and the other factors fixed, only the highest class (SHB, 1,500 m and above) stands out, at +0.7 points.
+- **Defects cost points.** Samples with 6–15 defects (G-2) score about 1 point below those with 5 or fewer (G-1), and samples with 16–50 defects (G-3) about 3 points below.
+- **A few bad cups separate the weak coffees.** Clean cup, uniformity and sweetness are scored cup by cup, and 86–93% of samples get a perfect 10 on each. Yet these three account for a third of the variance in total score.
+
+This is a revised version of my final project for an R data-analysis course at National Tsing Hua University (spring 2025). Besides translating it from Chinese, I checked every claim against the data and fixed what did not hold: the [changes](#appendix-a-changes-from-the-course-version) are listed at the end.
+
+**Keywords:** coffee grading, cupping scores, processing method, feature engineering, regression, data visualization
+
+# Data
+
+The data are the [TidyTuesday coffee ratings](https://github.com/rfordatascience/tidytuesday/tree/main/data/2020/2020-07-07) of 7 July 2020, which James LeDoux scraped from the CQI database. Each row is one sample graded by a CQI-licensed cupper.
+
+```{r load-data}
+coffee_raw <- read_csv("data/coffee_ratings.csv", show_col_types = FALSE)
+dim(coffee_raw)
+count(coffee_raw, species)
+```
+
+```{r data-preview}
+coffee_raw |>
+  select(total_cup_points, species, country_of_origin, variety, processing_method,
+         altitude_mean_meters, aroma:cupper_points) |>
+  head(5)
+```
+
+The 43 columns fall into six groups:
+
+| Group | Columns |
+|---|---|
+| Cupping scores | `aroma`, `flavor`, `aftertaste`, `acidity`, `body`, `balance`, `uniformity`, `clean_cup`, `sweetness`, `cupper_points`, and their total `total_cup_points` |
+| Green-bean grading | `category_one_defects`, `category_two_defects`, `quakers`, `moisture`, `color` |
+| Origin and producer | `species`, `variety`, `country_of_origin`, `region`, `farm_name`, `lot_number`, `owner`, `owner_1`, `producer`, `company`, `mill`, `in_country_partner` |
+| Processing and certification | `processing_method`, `certification_body`, `certification_address`, `certification_contact`, `ico_number`, `expiration`, `unit_of_measurement`, `bag_weight`, `number_of_bags` |
+| Dates | `harvest_year`, `grading_date` |
+| Altitude | `altitude` (as entered), `altitude_low_meters`, `altitude_high_meters`, `altitude_mean_meters` |
+
+## Data quality checks
+
+Four features of the data shape everything that follows.
+
+**1. The total is the sum of the ten attribute scores.** The two differ by at most 0.05 points for all but two samples:
+
+```{r check-total}
+attributes <- c("aroma", "flavor", "aftertaste", "acidity", "body", "balance",
+                "uniformity", "clean_cup", "sweetness", "cupper_points")
+
+coffee_raw |>
+  mutate(gap = total_cup_points - rowSums(across(all_of(attributes)))) |>
+  summarise(samples = n(),
+            within_0.05 = sum(abs(gap) <= 0.05),
+            largest_gap = max(abs(gap)))
+```
+
+A regression of the total on its own attributes therefore measures an accounting identity, not a relationship (see [Why the R-squared is so high](#why-the-r-squared-is-so-high)).
+
+**2. One sample scores zero on everything.** It is a data-entry error, not a coffee, so it is removed.
+
+```{r check-zero}
+coffee_raw |>
+  filter(total_cup_points == 0) |>
+  select(total_cup_points, species, country_of_origin, all_of(attributes))
+```
+
+**3. Altitude is often missing or impossible.**
+
+```{r check-altitude}
+coffee_raw |>
+  summarise(missing    = sum(is.na(altitude_mean_meters)),
+            below_100m = sum(altitude_mean_meters < 100, na.rm = TRUE),
+            from_2500m = sum(altitude_mean_meters >= 2500, na.rm = TRUE))
+
+coffee_raw |>
+  filter(altitude_mean_meters < 100 | altitude_mean_meters >= 2500) |>
+  distinct(country_of_origin, altitude, altitude_mean_meters) |>
+  arrange(altitude_mean_meters) |>
+  slice(c(1:4, (n() - 3):n()))
+```
+
+The values below 100 m are mostly typos such as "1.2" or "12oo" for 1,200 m. The values from 2,500 m up include feet entered as meters (3,280 ft is 1,000 m) and lost decimal points ("1901.64" became 190,164 m). They are set to missing rather than dropped. The course version filtered on altitude, which also removed every sample with *no* altitude (including 71 of the 73 samples from Hawaii) from all later analyses.
+
+**4. Robusta is cupped on a different form.** CQI grades Robusta on a separate cupping form. When the two tables were merged, TidyTuesday's [cleaning script](https://github.com/rfordatascience/tidytuesday/tree/main/data/2020/2020-07-07#cleaning-script) renamed Robusta's *Salt/Acid* score to `acidity`, *Bitter/Sweet* to `sweetness` and *Mouthfeel* to `body`. Those three columns therefore measure different things for the two species. Robusta is also only 28 of the 1,339 samples, so the attribute-level analyses below use Arabica only.
+
+# Feature engineering
+
+## Cleaning
+
+```{r clean}
+coffee <- coffee_raw |>
+  filter(total_cup_points > 0) |>
+  mutate(altitude_m = if_else(altitude_mean_meters >= 100 & altitude_mean_meters < 2500,
+                              altitude_mean_meters, NA_real_))
+
+c(samples = nrow(coffee), with_valid_altitude = sum(!is.na(coffee$altitude_m)))
+```
+
+## Quality grade
+
+The course version split the total into seven bands and called them SCAA grades. The Specialty Coffee Association's cupping protocol uses four classes: 90–100 *outstanding*, 85–89.99 *excellent* and 80–84.99 *very good* (all three are specialty coffee), and below 80, *below specialty quality*. This version uses the SCA classes.
+
+```{r grade}
+grade_levels <- c("Below specialty (<80)", "Very good (80–84.99)",
+                  "Excellent (85–89.99)", "Outstanding (90+)")
+
+coffee <- coffee |>
+  mutate(grade = cut(total_cup_points, breaks = c(-Inf, 80, 85, 90, Inf),
+                     labels = grade_levels, right = FALSE))
+
+count(coffee, grade)
+```
+
+## Altitude class
+
+Central American exporters grade beans by altitude: beans grown higher mature more slowly and are denser, or "harder". With the course version's cut-offs:
+
+```{r altitude-class}
+coffee <- coffee |>
+  mutate(altitude_class = case_when(
+    is.na(altitude_m)  ~ "Unknown",
+    altitude_m >= 1500 ~ "SHB",   # strictly hard bean
+    altitude_m >= 1350 ~ "HB",    # hard bean
+    altitude_m >= 1200 ~ "SH",    # semi-hard bean
+    TRUE               ~ "Low"
+  ) |> factor(levels = c("Low", "SH", "HB", "SHB", "Unknown")))
+
+count(coffee, altitude_class)
+```
+
+## Origin
+
+The five largest origins keep their names; every other country becomes "Other".
+
+```{r origin}
+top5_countries <- coffee |>
+  filter(!is.na(country_of_origin)) |>
+  count(country_of_origin, sort = TRUE) |>
+  slice_head(n = 5) |>
+  pull(country_of_origin)
+
+coffee <- coffee |>
+  mutate(top_country = if_else(country_of_origin %in% top5_countries,
+                               country_of_origin, "Other") |>
+           factor(levels = c(top5_countries, "Other")))
+
+count(coffee, top_country)
+```
+
+## Defect grade
+
+Green coffee is also graded by counting defective beans in a sample: category 1 defects (severe, such as fully black or sour beans), category 2 defects (such as broken or insect-damaged beans) and quakers (unripe beans that stay pale when roasted). The course version graded the total count from G-1 to G-5:
+
+```{r defect-grade}
+coffee <- coffee |>
+  mutate(defects = category_one_defects + category_two_defects + quakers,
+         defect_grade = case_when(
+           defects <= 5  ~ "G-1",
+           defects <= 15 ~ "G-2",
+           defects <= 50 ~ "G-3",
+           defects <= 80 ~ "G-4",
+           defects > 80  ~ "G-5",
+           TRUE          ~ "Unknown"))   # one sample has no quaker count
+
+coffee |>
+  count(grade, defect_grade) |>
+  pivot_wider(names_from = defect_grade, values_from = n, values_fill = 0)
+```
+
+No sample has more than 80 defects, so G-5 is empty.
+
+# Exploratory analysis
+
+## Defects by country
+
+```{r fig-defects-country, fig.height = 4}
+defect_cols <- c(`G-1` = "#84b9f3", `G-2` = "#519ced", `G-3` = "#2370cd",
+                 `G-4` = "#1757ac", `G-5` = "#0e3d7e")
+
+defect_share <- coffee |>
+  filter(defect_grade != "Unknown") |>
+  count(top_country, defect_grade) |>
+  group_by(top_country) |>
+  mutate(share = n / sum(n)) |>
+  ungroup()
+
+g1_share <- defect_share |>
+  filter(defect_grade == "G-1") |>
+  select(top_country, g1 = share)
+
+country_order <- g1_share |> arrange(g1) |> pull(top_country) |> as.character()
+
+defect_share |>
+  mutate(top_country = factor(top_country, levels = country_order)) |>
+  ggplot(aes(share, top_country, fill = defect_grade)) +
+  geom_col(width = 0.65, colour = "white", linewidth = 0.6,
+           position = position_stack(reverse = TRUE)) +
+  geom_text(data = mutate(g1_share, top_country = factor(top_country, levels = country_order)),
+            aes(x = 0.015, y = top_country, label = percent(g1, accuracy = 1)),
+            inherit.aes = FALSE, hjust = 0, size = 3.6, colour = ink[["primary"]]) +
+  scale_x_continuous(labels = percent, expand = expansion(mult = c(0, 0.01))) +
+  scale_fill_manual(values = defect_cols) +
+  labs(x = "Share of samples", y = NULL, fill = "Defect grade",
+       title = "Mexico has the fewest low-defect samples",
+       subtitle = "Share of samples in each defect grade; the label is the G-1 share (5 defects or fewer)")
+```
+
+```{r g1-by-country}
+g1_share |> arrange(desc(g1)) |> mutate(g1 = percent(g1, accuracy = 0.1))
+```
+
+Every origin has mostly low-defect samples, but Mexico has the lowest G-1 share by far, at `r percent(g1_share$g1[g1_share$top_country == "Mexico"], accuracy = 1)`. That could reflect lower quality, but also local conditions or how strictly the beans were sorted before grading.
+
+## Attribute scores by grade
+
+```{r fig-attributes-grade, fig.height = 4.6}
+sensory <- setdiff(attributes, "cupper_points")
+
+coffee |>
+  filter(species == "Arabica", grade != "Outstanding (90+)") |>
+  pivot_longer(all_of(sensory), names_to = "attribute", values_to = "score") |>
+  mutate(attribute = reorder_within(attribute, score, grade, median)) |>
+  ggplot(aes(score, attribute)) +
+  geom_boxplot(fill = blues[["100"]], colour = blues[["550"]], width = 0.6,
+               outlier.size = 0.8, outlier.alpha = 0.4) +
+  scale_y_reordered() +
+  facet_wrap(~ grade, scales = "free_y") +
+  labs(x = "Score", y = NULL,
+       title = "Weak coffees lose points on clean cup, uniformity and sweetness",
+       subtitle = "Arabica samples; the single outstanding sample is left out")
+```
+
+The better the grade, the tighter the distributions and the fewer the outliers. Below-specialty coffees have long tails in clean cup, uniformity and sweetness. These three are scored cup by cup (each of five cups earns 2 points), so one bad cup costs two points. To tell apart coffees of a similar grade, look at these three first. [Why the R-squared is so high](#why-the-r-squared-is-so-high) measures how much they matter.
+
+## Arabica vs. Robusta
+
+The two species dominate the world coffee trade.
+
+```{r species-table}
+species_scores <- coffee |>
+  pivot_longer(all_of(attributes), names_to = "attribute", values_to = "score") |>
+  group_by(attribute, species) |>
+  summarise(mean = mean(score), median = median(score), .groups = "drop")
+
+species_scores |>
+  pivot_wider(names_from = species, values_from = c(mean, median)) |>
+  mutate(across(where(is.double), ~ round(.x, 2))) |>
+  arrange(desc(mean_Arabica - mean_Robusta))
+```
+
+```{r fig-species, fig.height = 5}
+robusta_form <- c(acidity   = "acidity (Robusta: salt/acid)",
+                  sweetness = "sweetness (Robusta: bitter/sweet)",
+                  body      = "body (Robusta: mouthfeel)")
+
+species_scores |>
+  mutate(label = coalesce(robusta_form[attribute], attribute) |> fct_reorder(mean)) |>
+  ggplot(aes(mean, label)) +
+  geom_line(aes(group = label), colour = ink[["muted"]], linewidth = 1) +
+  geom_point(aes(fill = species), shape = 21, size = 3.6, colour = "white", stroke = 0.8) +
+  scale_fill_manual(values = c(Arabica = pal[["blue"]], Robusta = pal[["orange"]])) +
+  labs(x = "Mean score", y = NULL, fill = NULL,
+       title = "The species differ most on sweetness, but the forms differ too",
+       subtitle = sprintf("Mean score per attribute; %d Arabica and %d Robusta samples",
+                          sum(coffee$species == "Arabica"), sum(coffee$species == "Robusta")))
+```
+
+On the other nine attributes the two species are within 0.3 points of each other, with Robusta slightly higher on most. The large gap is sweetness: about 9.9 for Arabica against 7.7 for Robusta. That gap comes from the forms, not the coffee. Arabica's sweetness counts sweet cups, and is a perfect 10 for `r percent(mean(coffee$sweetness[coffee$species == "Arabica"] == 10), accuracy = 1)` of samples. Robusta's "sweetness" is its Bitter/Sweet score, rated like the quality attributes. Means and medians agree closely, so outliers do not drive these comparisons.
+
+## Processing methods by country
+
+```{r fig-processing-mix, fig.height = 4.4}
+proc_levels <- c("Washed / Wet", "Natural / Dry", "Semi-washed / Semi-pulped",
+                 "Pulped natural / honey", "Other", "Unknown")
+proc_cols <- set_names(c(pal[["blue"]], pal[["orange"]], pal[["aqua"]],
+                         pal[["yellow"]], pal[["magenta"]], "#d9d9d9"), proc_levels)
+
+proc_mix <- coffee |>
+  mutate(processing = factor(coalesce(processing_method, "Unknown"), levels = proc_levels)) |>
+  count(top_country, processing) |>
+  group_by(top_country) |>
+  mutate(share = n / sum(n)) |>
+  ungroup()
+
+ggplot(proc_mix, aes(share, fct_rev(top_country), fill = processing)) +
+  geom_col(width = 0.65, colour = "white", linewidth = 0.6,
+           position = position_stack(reverse = TRUE)) +
+  geom_text(aes(label = if_else(share >= 0.08, percent(share, accuracy = 1), ""),
+                colour = processing %in% c("Pulped natural / honey", "Unknown")),
+            position = position_stack(vjust = 0.5, reverse = TRUE), size = 3.3) +
+  scale_fill_manual(values = proc_cols, drop = FALSE) +
+  scale_colour_manual(values = c(`TRUE` = ink[["primary"]], `FALSE` = "white"), guide = "none") +
+  scale_x_continuous(labels = percent, expand = c(0, 0)) +
+  guides(fill = guide_legend(nrow = 2)) +
+  labs(x = "Share of samples", y = NULL, fill = NULL,
+       title = "Brazil mostly dries its coffee; washing dominates elsewhere",
+       subtitle = "Processing method by origin (labels on segments of 8% or more)")
+```
+
+Colombia, Guatemala and Mexico mostly wash their coffee. Brazil mostly uses the natural (dry) process, and Taiwan has the most varied mix.
+
+## Flavor and body by country and altitude
+
+```{r fig-flavor-body, fig.height = 7.5}
+flavor_body <- coffee |>
+  filter(species == "Arabica") |>
+  group_by(top_country, altitude_class) |>
+  summarise(n = n(), flavor = mean(flavor), body = mean(body), .groups = "drop") |>
+  filter(n >= 5)
+
+fb_limits <- range(c(flavor_body$flavor, flavor_body$body))
+
+heat_tile <- function(var, label) {
+  ggplot(flavor_body, aes(altitude_class, fct_rev(top_country), fill = .data[[var]])) +
+    geom_tile(colour = "white", linewidth = 1.5) +
+    geom_text(aes(label = sprintf("%.2f", .data[[var]]),
+                  colour = .data[[var]] > mean(fb_limits)), size = 3.4) +
+    scale_fill_gradient(low = blues[["100"]], high = blues[["700"]], limits = fb_limits) +
+    scale_colour_manual(values = c(`TRUE` = "white", `FALSE` = ink[["primary"]]), guide = "none") +
+    labs(x = NULL, y = NULL, fill = label) +
+    theme(panel.grid = element_blank(), legend.position = "right")
+}
+
+p_flavor <- heat_tile("flavor", "Mean\nflavor")
+p_body   <- heat_tile("body", "Mean\nbody")
+
+p_flavor / p_body +
+  plot_annotation(title = "Flavor and body vary little across origins and altitudes",
+                  subtitle = "Arabica; cells with at least 5 samples")
+```
+
+```{r flavor-body-range}
+flavor_body |>
+  summarise(across(c(flavor, body), list(min = min, max = max))) |>
+  mutate(across(everything(), ~ round(.x, 2)))
+```
+
+Mean flavor and body stay within a narrow band (about 7.2–7.8 points) for every origin and altitude class with at least five samples, and Mexico's row is consistently near the bottom. Within the five largest origins, altitude shows no consistent pattern: in Mexico, Colombia and Guatemala the SHB cell is not the best for flavor. The high SHB value for "Other" pools several countries, so it mixes origin with altitude. The [multi-factor model](#what-explains-quality-beyond-the-cupping-form) separates the two.
+
+## Flavor by variety
+
+```{r fig-variety, fig.height = 4.6}
+top_varieties <- coffee |>
+  filter(species == "Arabica", !is.na(variety)) |>
+  count(variety, sort = TRUE) |>
+  slice_head(n = 10)
+
+variety_flavor <- coffee |>
+  filter(species == "Arabica") |>
+  inner_join(top_varieties, by = "variety") |>
+  mutate(variety_label = fct_reorder(paste0(variety, " (n = ", n, ")"), flavor, median))
+
+ggplot(variety_flavor, aes(flavor, variety_label)) +
+  geom_boxplot(fill = blues[["100"]], colour = blues[["550"]], width = 0.6,
+               outlier.size = 0.8, outlier.alpha = 0.4) +
+  labs(x = "Flavor score", y = NULL,
+       title = "Variety medians differ by a quarter point at most",
+       subtitle = "The ten most common Arabica varieties")
+```
+
+```{r variety-table}
+variety_summary <- variety_flavor |>
+  group_by(variety) |>
+  summarise(n = n(), median_flavor = median(flavor), iqr_flavor = IQR(flavor),
+            main_origins = paste(head(names(sort(table(country_of_origin), decreasing = TRUE)), 2),
+                                 collapse = ", ")) |>
+  arrange(desc(median_flavor)) |>
+  mutate(across(where(is.double), ~ round(.x, 2)))
+
+variety_summary
+```
+
+`r variety_summary$variety[1]` and `r variety_summary$variety[2]` have the highest median flavor (`r variety_summary$median_flavor[1]`), but they are also among the smallest groups (`r variety_summary$n[1]` and `r variety_summary$n[2]` samples). The medians of all ten varieties lie between `r min(variety_summary$median_flavor)` and `r max(variety_summary$median_flavor)`, so variety on its own is a weak signal. Robusta is left out: 25 of its 28 samples have no variety recorded.
+
+## Aftertaste: linear or quadratic?
+
+```{r aftertaste-fits}
+aftertaste_fits <- list(linear    = lm(total_cup_points ~ aftertaste, data = coffee),
+                        quadratic = lm(total_cup_points ~ aftertaste + I(aftertaste^2), data = coffee))
+
+aftertaste_fits |>
+  map_dfr(glance, .id = "fit") |>
+  select(fit, r.squared, sigma, AIC) |>
+  mutate(across(where(is.double), ~ round(.x, 3)))
+
+# slope of the quadratic fit: total points per extra point of aftertaste
+quad_coef <- coef(aftertaste_fits$quadratic)
+slope_at  <- function(x) quad_coef[["aftertaste"]] + 2 * quad_coef[["I(aftertaste^2)"]] * x
+```
+
+```{r fig-aftertaste, fig.height = 4.6}
+ggplot(coffee, aes(aftertaste, total_cup_points)) +
+  geom_point(colour = ink[["muted"]], alpha = 0.5, size = 1.4) +
+  geom_smooth(aes(colour = "Linear"), method = "lm", formula = y ~ x,
+              se = FALSE, linewidth = 0.9) +
+  geom_smooth(aes(colour = "Quadratic"), method = "lm", formula = y ~ x + I(x^2),
+              se = FALSE, linewidth = 0.9) +
+  scale_colour_manual(values = c(Linear = pal[["blue"]], Quadratic = pal[["orange"]])) +
+  labs(x = "Aftertaste score", y = "Total cup points", colour = NULL,
+       title = "Each point of aftertaste is worth less at the top of the scale",
+       subtitle = "All samples, with linear and quadratic least-squares fits")
+```
+
+The quadratic fit is concave: it falls below the straight line at both ends. Around an aftertaste of 6.5, one more point of aftertaste goes with about `r round(slope_at(6.5))` more total points; around 8, with only about `r round(slope_at(8))`. The improvement over the straight line is statistically clear (AIC falls by `r round(AIC(aftertaste_fits$linear) - AIC(aftertaste_fits$quadratic))`) but small (R² of `r fmt_num(glance(aftertaste_fits$quadratic)$r.squared, 3)` against `r fmt_num(glance(aftertaste_fits$linear)$r.squared, 3)`). The scattered low totals in the middle of the range are coffees with a failed cup on clean cup or uniformity, which no curve in aftertaste can capture. This chart was added after the regressions below found that squared terms improve the in-sample fit.
+
+## Altitude and total score
+
+```{r altitude-slopes}
+altitude_data <- filter(coffee, !is.na(altitude_m))
+
+altitude_slopes <- altitude_data |>
+  group_by(species) |>
+  summarise(n = n(),
+            points_per_doubling = coef(lm(total_cup_points ~ log2(altitude_m)))[[2]],
+            p_value = summary(lm(total_cup_points ~ log2(altitude_m)))$coefficients[2, 4],
+            correlation = cor(total_cup_points, log2(altitude_m)))
+
+altitude_slopes |> mutate(across(where(is.double), ~ signif(.x, 3)))
+```
+
+```{r fig-altitude, fig.height = 4.8}
+ggplot(altitude_data, aes(altitude_m, total_cup_points, colour = species)) +
+  geom_point(alpha = 0.45, size = 1.6) +
+  geom_smooth(method = "lm", formula = y ~ x, se = FALSE, linewidth = 0.9) +
+  scale_x_log10(breaks = c(100, 200, 500, 1000, 2000), labels = comma) +
+  scale_colour_manual(values = c(Arabica = pal[["blue"]], Robusta = pal[["orange"]])) +
+  coord_cartesian(ylim = c(70, 91)) +
+  labs(x = "Mean altitude (m, log scale)", y = "Total cup points", colour = NULL,
+       title = "Higher-grown Arabica scores higher",
+       subtitle = sprintf("Samples with a valid altitude; the y-axis starts at 70, hiding %d samples that still count in the fits",
+                          sum(altitude_data$total_cup_points < 70)))
+```
+
+Arabica's total rises about `r round(altitude_slopes$points_per_doubling[altitude_slopes$species == "Arabica"], 1)` points for each doubling of altitude (blue line). Cooler highland nights slow ripening, which is the usual explanation. Robusta's line (orange) rests on only `r altitude_slopes$n[altitude_slopes$species == "Robusta"]` samples, and its slope is not distinguishable from zero. The correlation is modest: altitude is one factor among several.
+
+## Quality grade by altitude class
+
+```{r fig-grade-altitude, fig.height = 4.2}
+grade_altitude <- coffee |>
+  count(altitude_class, grade) |>
+  complete(altitude_class, grade, fill = list(n = 0)) |>
+  group_by(altitude_class) |>
+  mutate(share = n / sum(n), class_n = sum(n)) |>
+  ungroup() |>
+  mutate(class_label = fct_reorder(paste0(altitude_class, "\n(n = ", class_n, ")"),
+                                   as.integer(altitude_class)))
+
+ggplot(grade_altitude, aes(class_label, fct_rev(grade), fill = share)) +
+  geom_tile(colour = "white", linewidth = 1.5) +
+  geom_text(aes(label = percent(share, accuracy = 0.1), colour = share > 0.5), size = 3.5) +
+  scale_fill_gradient(low = blues[["100"]], high = blues[["700"]],
+                      labels = percent, limits = c(0, 1)) +
+  scale_colour_manual(values = c(`TRUE` = "white", `FALSE` = ink[["primary"]]), guide = "none") +
+  labs(x = NULL, y = NULL, fill = "Share of\nclass",
+       title = "Every altitude class is mostly 'very good'",
+       subtitle = "Grade mix within each altitude class") +
+  theme(panel.grid = element_blank(), legend.position = "right")
+```
+
+The single outstanding sample comes from the SHB class, which also has the largest share of excellent coffee and the smallest share below specialty. But most samples in every class are very good (80–84.99), so altitude does not decide the grade on its own.
+
+The 28 Robusta samples all come from outside the five largest origins:
+
+```{r robusta-origins}
+coffee |>
+  filter(species == "Robusta") |>
+  count(country_of_origin, sort = TRUE)
+```
+
+# Regression models
+
+## Does processing change sweetness or acidity?
+
+Coffee guides often say that natural (dry-processed) coffees taste fuller and sweeter, while washed coffees taste cleaner and more acidic. Here is a test on the Arabica samples with a known method, with natural as the baseline:
+
+```{r processing-models}
+processing_data <- coffee |>
+  filter(species == "Arabica", !is.na(processing_method), processing_method != "Other") |>
+  mutate(processing_method = fct_relevel(processing_method, "Natural / Dry"))
+
+fit_sweetness <- lm(sweetness ~ processing_method, data = processing_data)
+fit_acidity   <- lm(acidity ~ processing_method, data = processing_data)
+
+bind_rows(sweetness = tidy(fit_sweetness), acidity = tidy(fit_acidity), .id = "outcome") |>
+  tidy_table()
+
+bind_rows(sweetness = glance(fit_sweetness), acidity = glance(fit_acidity), .id = "outcome") |>
+  select(outcome, r.squared, p.value, nobs) |>
+  tidy_table() |>
+  rename(F_test_p_value = p.value)
+
+washed_p <- tidy(fit_sweetness)$p.value[tidy(fit_sweetness)$term == "processing_methodWashed / Wet"]
+```
+
+Washed coffees score `r round(coef(fit_sweetness)[["processing_methodWashed / Wet"]], 2)` points *higher* on sweetness than naturals (p `r fmt_p(washed_p)`), the opposite of the claim, and no method differs from natural on acidity. The sweetness difference is statistically clear but tiny: processing explains about `r percent(glance(fit_sweetness)$r.squared, accuracy = 1)` of the variation in sweetness, and less than 0.1% in acidity. Arabica's sweetness is also a poor measure of how sweet a coffee tastes: it records whether each of five cups tasted sweet, and is 10 for most samples. The data give no support to "naturals are sweeter, washed coffees are more acidic". Origin and altitude could hide such effects, which is why the [multi-factor model](#what-explains-quality-beyond-the-cupping-form) below includes them.
+
+## Defect grade and total score
+
+```{r defect-model}
+fit_defects <- lm(total_cup_points ~ defect_grade,
+                  data = filter(coffee, defect_grade != "Unknown"))
+
+tidy(fit_defects) |> tidy_table()
+glance(fit_defects) |>
+  select(r.squared, adj.r.squared, p.value, nobs) |>
+  tidy_table() |>
+  rename(F_test_p_value = p.value)
+```
+
+As expected, the more defects, the lower the score: about one point lower for G-2 and three for G-3 than for G-1. G-4 (about `r fmt_num(coef(fit_defects)[["defect_gradeG-4"]], 0)` points) rests on only `r sum(coffee$defect_grade == "G-4")` samples. Defect grade alone explains about `r percent(glance(fit_defects)$r.squared, accuracy = 1)` of the variation in total score.
+
+## Total score from the cupping attributes
+
+The course version modeled the total from seven of its attributes, first linearly (OLS0), then with squared terms (OLS1) and with interactions (OLS2):
+
+```{r attribute-models}
+f_ols0 <- total_cup_points ~ aroma + body + acidity + flavor + balance + aftertaste + sweetness
+f_ols1 <- update(f_ols0, . ~ . + I(aroma^2) + I(body^2) + I(acidity^2) + I(flavor^2) +
+                   I(balance^2) + I(aftertaste^2) + I(sweetness^2))
+f_ols2 <- total_cup_points ~ (aroma + flavor + sweetness) * (body + acidity)
+
+ols0 <- lm(f_ols0, data = coffee)
+ols1 <- lm(f_ols1, data = coffee)
+ols2 <- lm(f_ols2, data = coffee)
+
+summary(ols0)
+```
+
+### Diagnostics for OLS0
+
+```{r fig-ols0-diagnostics, fig.height = 6.5}
+autoplot(ols0, alpha = 0.35, colour = ink[["secondary"]],
+         smooth.colour = pal[["orange"]], ad.colour = ink[["muted"]])
+```
+
+- **Residuals vs fitted:** the large residuals are almost all negative, down to about −8 points. These are coffees whose totals fall far short of what the seven attributes predict. All 25 of the most negative have a failed cup on clean cup or uniformity, which the model leaves out. The smoothed curve also dips at both ends of the fitted range.
+- **Normal Q–Q:** the lower tail is far heavier than a normal distribution's; the upper tail only slightly.
+- **Scale–location:** the spread of the residuals is largest for low fitted values and smallest around 85 points.
+- **Residuals vs leverage:** a few low-scoring samples combine high leverage with large residuals, so they pull on the fit.
+
+### Model comparison
+
+```{r model-comparison}
+attribute_models <- list(`OLS0 linear` = ols0, `OLS1 + squares` = ols1,
+                         `OLS2 + interactions` = ols2)
+
+attribute_models |>
+  map_dfr(glance, .id = "model") |>
+  select(model, r.squared, adj.r.squared, sigma, AIC, BIC, nobs) |>
+  mutate(across(where(is.double), ~ round(.x, 3)))
+```
+
+In-sample, OLS1 is the best of the three on every measure (adjusted R², AIC, BIC and σ), which is why the course version chose it. Adding interactions (OLS2) makes the fit worse than the plain linear model.
+
+### Out-of-sample error
+
+The course version scored the models on a single 70/30 split without a random seed, so its number changed on every run. Here the split is repeated 200 times with a fixed seed:
+
+```{r attribute-test-error}
+set.seed(2025)
+split_mse <- map_dfr(1:200, function(i) {
+  idx   <- sample(nrow(coffee), size = round(0.7 * nrow(coffee)))
+  train <- coffee[idx, ]
+  test  <- coffee[-idx, ]
+  map_dfr(list(OLS0 = f_ols0, OLS1 = f_ols1, OLS2 = f_ols2), function(f) {
+    pred <- predict(lm(f, data = train), newdata = test)
+    tibble(mse = mean((test$total_cup_points - pred)^2))
+  }, .id = "model")
+})
+
+split_summary <- split_mse |>
+  group_by(model) |>
+  summarise(mean_mse = mean(mse), rmse = sqrt(mean(mse)),
+            mse_5th_pct = quantile(mse, 0.05), mse_95th_pct = quantile(mse, 0.95)) |>
+  mutate(across(where(is.double), ~ round(.x, 3)))
+
+split_summary
+```
+
+Out of sample, the ranking changes. The plain linear model OLS0 has the lowest average error (RMSE `r split_summary$rmse[split_summary$model == "OLS0"]` points), and OLS1 comes second (`r split_summary$rmse[split_summary$model == "OLS1"]`). The squared terms fit the training data a little better but extrapolate badly on some held-out samples, so OLS1's error also varies more from split to split (see the 95th percentile).
+
+## Why the R-squared is so high
+
+An R² near 0.9 looks like a strong model, but it is mostly arithmetic. The total *is* the sum of the ten attributes. Regressing it on all ten recovers that identity: every coefficient is 1 and the residual error is a rounding error.
+
+```{r identity-model}
+fit_all10 <- lm(reformulate(attributes, response = "total_cup_points"), data = coffee)
+
+glance(fit_all10) |> select(r.squared, sigma, nobs) |> mutate(across(where(is.double), ~ round(.x, 4)))
+tidy(fit_all10) |> select(term, estimate, std.error) |> mutate(across(where(is.double), ~ round(.x, 3)))
+```
+
+OLS0–OLS2 leave out three attributes (uniformity, clean cup and cupper points), so their residuals are those attributes, and the squared terms partly stand in for them. A more useful question is which attributes make totals *differ*. Because the total is a sum, its variance splits exactly into one share per attribute: Var(total) = Σ Cov(attribute, total).
+
+```{r fig-variance-share, fig.height = 4.6}
+arabica <- filter(coffee, species == "Arabica")
+per_cup <- c("uniformity", "clean_cup", "sweetness")
+
+variance_share <- tibble(attribute = attributes) |>
+  mutate(share     = map_dbl(attribute, \(a) cov(arabica[[a]], arabica$total_cup_points)) /
+                     var(arabica$total_cup_points),
+         perfect10 = map_dbl(attribute, \(a) mean(arabica[[a]] == 10)),
+         scoring   = if_else(attribute %in% per_cup, "Scored cup by cup (2 points per cup)",
+                             "Scored on a quality scale"))
+
+ggplot(variance_share, aes(share, fct_reorder(attribute, share), fill = scoring)) +
+  geom_col(width = 0.65) +
+  geom_text(aes(label = percent(share, accuracy = 0.1)), hjust = -0.15, size = 3.5,
+            colour = ink[["primary"]]) +
+  scale_x_continuous(labels = percent, expand = expansion(mult = c(0, 0.12))) +
+  scale_fill_manual(values = c(`Scored cup by cup (2 points per cup)` = pal[["blue"]],
+                               `Scored on a quality scale` = ink[["muted"]])) +
+  labs(x = "Share of the variance of the total score", y = NULL, fill = NULL,
+       title = "Clean cup accounts for the largest share of score differences",
+       subtitle = "Arabica samples; the shares sum to 100%")
+```
+
+```{r variance-share-table}
+variance_share |>
+  arrange(desc(share)) |>
+  transmute(attribute, share = percent(share, accuracy = 0.1),
+            perfect_10 = percent(perfect10, accuracy = 1))
+```
+
+Clean cup has the largest share even though `r percent(variance_share$perfect10[variance_share$attribute == "clean_cup"], accuracy = 1)` of samples score a perfect 10 on it: when a cup fails, the total drops in two-point steps. Together, the three cup-by-cup attributes account for `r percent(sum(variance_share$share[variance_share$attribute %in% per_cup]), accuracy = 1)` of the variance. This is the finding behind the box plots above: the rare bad cup is what separates weak coffees from good ones.
+
+## What explains quality beyond the cupping form
+
+The cupping attributes describe the cup; they cannot say *why* one coffee scores higher than another. For that, the total is modeled on what is known before tasting: country, altitude class, processing method, variety, defect count and moisture. The model uses Arabica samples only. Countries and varieties with fewer than 20 samples are pooled as "Other", and a missing processing method or variety becomes its own level, "Unknown".
+
+```{r factor-models}
+model_data <- arabica |>
+  filter(!is.na(country_of_origin), !is.na(defects)) |>
+  mutate(country     = fct_lump_min(country_of_origin, min = 20),
+         processing  = fct_na_value_to_level(factor(processing_method), level = "Unknown"),
+         variety     = fct_na_value_to_level(fct_lump_min(variety, min = 20), level = "Unknown"),
+         log_defects = log1p(defects))
+
+model_formulas <- list(
+  `Processing method` = total_cup_points ~ processing,
+  `Altitude class`    = total_cup_points ~ altitude_class,
+  `Defect count`      = total_cup_points ~ log_defects,
+  `Country`           = total_cup_points ~ country,
+  `All factors`       = total_cup_points ~ country + altitude_class + processing +
+                          variety + log_defects + moisture)
+
+model_formulas |>
+  map(lm, data = model_data) |>
+  map_dfr(glance, .id = "model") |>
+  select(model, r.squared, adj.r.squared, sigma, df, nobs) |>
+  mutate(across(where(is.double), ~ round(.x, 3)))
+```
+
+In-sample R² flatters a model with many dummy variables, so each model is also scored on held-out data, over 200 random 70/30 splits. Out-of-sample R² compares the test-set error with that of predicting the training-set mean for every sample:
+
+```{r factor-models-oos}
+set.seed(2025)
+oos <- map_dfr(1:200, function(i) {
+  idx   <- sample(nrow(model_data), size = round(0.7 * nrow(model_data)))
+  train <- model_data[idx, ]
+  test  <- model_data[-idx, ]
+  baseline_sse <- sum((test$total_cup_points - mean(train$total_cup_points))^2)
+  map_dfr(model_formulas, function(f) {
+    pred <- predict(lm(f, data = train), newdata = test)
+    tibble(r2   = 1 - sum((test$total_cup_points - pred)^2) / baseline_sse,
+           rmse = sqrt(mean((test$total_cup_points - pred)^2)),
+           baseline_rmse = sqrt(baseline_sse / nrow(test)))
+  }, .id = "model")
+})
+
+oos_summary <- oos |>
+  group_by(model) |>
+  summarise(r2_mean = mean(r2), r2_5th = quantile(r2, 0.05), r2_95th = quantile(r2, 0.95),
+            rmse = mean(rmse), baseline_rmse = mean(baseline_rmse))
+
+oos_summary |> arrange(r2_mean) |> mutate(across(where(is.double), ~ round(.x, 3)))
+```
+
+```{r fig-oos-r2, fig.height = 3.8}
+oos_summary |>
+  mutate(model = fct_reorder(model, r2_mean)) |>
+  ggplot(aes(r2_mean, model)) +
+  geom_col(width = 0.55, fill = pal[["blue"]]) +
+  geom_errorbar(aes(xmin = r2_5th, xmax = r2_95th), width = 0.2,
+                colour = ink[["primary"]], linewidth = 0.5) +
+  geom_text(aes(x = r2_95th, label = percent(r2_mean, accuracy = 0.1)),
+            hjust = -0.3, size = 3.6, colour = ink[["primary"]]) +
+  scale_x_continuous(labels = percent, expand = expansion(mult = c(0.02, 0.15))) +
+  labs(x = "Out-of-sample R² (whiskers: 5th–95th percentile over 200 splits)", y = NULL,
+       title = "Origin explains the most; processing method almost nothing",
+       subtitle = "Share of the variation in total score explained on held-out Arabica samples")
+```
+
+Each factor's contribution, given all the others (F-tests for dropping one factor at a time):
+
+```{r factor-drop1}
+full_model <- lm(model_formulas$`All factors`, data = model_data)
+
+drop1(full_model, test = "F") |>
+  as_tibble(rownames = "factor") |>
+  filter(factor != "<none>") |>
+  transmute(factor, df = Df, sum_of_squares = round(`Sum of Sq`, 1),
+            F = round(`F value`, 2), p.value = `Pr(>F)`) |>
+  tidy_table()
+```
+
+```{r factor-coefficients}
+full_coefs <- tidy(full_model, conf.int = TRUE)
+
+full_coefs |>
+  filter(str_detect(term, "^(altitude_class|processing|log_defects|moisture)")) |>
+  select(term, estimate, std.error, p.value) |>
+  tidy_table()
+
+country_effects <- full_coefs |>
+  filter(str_starts(term, "country")) |>
+  mutate(country = str_remove(term, "^country"))
+effect_of <- function(x) fmt_num(country_effects$estimate[country_effects$country == x])
+```
+
+```{r fig-country-effects, fig.height = 5}
+country_effects |>
+  mutate(country = fct_reorder(country, estimate)) |>
+  ggplot(aes(estimate, country)) +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = ink[["secondary"]], linewidth = 0.5) +
+  geom_errorbar(aes(xmin = conf.low, xmax = conf.high), width = 0,
+                colour = blues[["550"]], linewidth = 0.6) +
+  geom_point(colour = pal[["blue"]], size = 2.8) +
+  labs(x = "Points relative to Brazil (dashed line), with 95% confidence intervals", y = NULL,
+       title = "Ethiopia and Kenya score highest, other things equal",
+       subtitle = "Country effects from the all-factors model (Arabica)")
+```
+
+- **Country** is the strongest factor. Holding the other factors fixed, Ethiopian coffees score about `r effect_of("Ethiopia")` points above Brazilian ones and Kenyan coffees about `r effect_of("Kenya")` above. Nicaragua (`r effect_of("Nicaragua")`), Honduras (`r effect_of("Honduras")`) and Mexico (`r effect_of("Mexico")`) score lower.
+- **Defects** are next: the total falls about `r abs(round(coef(full_model)[["log_defects"]], 1))` points each time the defect count plus one grows e-fold (roughly triples).
+- **Altitude:** only the SHB class stands out, at about `r round(coef(full_model)[["altitude_classSHB"]], 1)` points above low-grown coffee.
+- **Processing method and variety** are statistically significant, but they matter far less than country (compare the sums of squares above).
+- Even with everything combined, about 80% of the variation is left unexplained. It reflects what the data do not record (farm practice, harvest and storage, the roasting of the sample) and differences between cuppers.
+
+# KPIs
+
+These key indicators are computed with `data.table`, using Arabica samples.
+
+```{r kpi-setup}
+coffee_dt <- as.data.table(coffee)[species == "Arabica"]
+```
+
+## Aftertaste by processing method
+
+```{r kpi-aftertaste}
+aftertaste_kpi <- coffee_dt[, .(n = .N, mean_aftertaste = mean(aftertaste),
+                                se = sd(aftertaste) / sqrt(.N)),
+                            keyby = .(processing_method)]
+aftertaste_kpi[, processing := fcoalesce(processing_method, "Unknown")]
+aftertaste_kpi[, .(processing, n, mean_aftertaste = round(mean_aftertaste, 3))]
+
+anova(lm(aftertaste ~ processing_method, data = coffee_dt))
+```
+
+```{r fig-kpi-aftertaste, fig.height = 3.6}
+ggplot(aftertaste_kpi, aes(mean_aftertaste, fct_reorder(processing, mean_aftertaste))) +
+  geom_errorbar(aes(xmin = mean_aftertaste - 1.96 * se, xmax = mean_aftertaste + 1.96 * se),
+                width = 0, colour = blues[["550"]], linewidth = 0.6) +
+  geom_point(colour = pal[["blue"]], size = 3) +
+  labs(x = "Mean aftertaste (95% confidence interval)", y = NULL,
+       title = "Naturals have a slightly longer aftertaste than washed coffees",
+       subtitle = "Arabica samples by processing method")
+```
+
+The course version concluded that processing does not affect aftertaste. In fact the differences are statistically significant (see the ANOVA above), but small: natural coffees average about 0.1 points more than washed ones. This fits the reputation of naturals for a fuller cup. Origin may explain part of it, since natural and washed coffees come from different countries.
+
+## Body by country
+
+```{r kpi-body}
+body_kpi <- coffee_dt[!is.na(country_of_origin),
+                      .(n = .N, median_body = median(body), mean_body = mean(body),
+                        se = sd(body) / sqrt(.N), varieties = uniqueN(variety, na.rm = TRUE)),
+                      keyby = .(country_of_origin)][order(-mean_body)]
+
+body_kpi[, .(country_of_origin, n, median_body, mean_body = round(mean_body, 2), varieties)]
+```
+
+```{r fig-kpi-body, fig.height = 5.4}
+body_kpi[n >= 10] |>
+  mutate(origin = if_else(country_of_origin %in% top5_countries, "Five largest origins", "Other origins")) |>
+  ggplot(aes(mean_body, fct_reorder(country_of_origin, mean_body), colour = origin)) +
+  geom_errorbar(aes(xmin = mean_body - 1.96 * se, xmax = mean_body + 1.96 * se),
+                width = 0, linewidth = 0.6) +
+  geom_point(size = 2.8) +
+  scale_colour_manual(values = c(`Five largest origins` = pal[["blue"]], `Other origins` = ink[["muted"]])) +
+  labs(x = "Mean body (95% confidence interval)", y = NULL, colour = NULL,
+       title = "Body differs little between origins",
+       subtitle = "Arabica; countries with at least 10 samples")
+```
+
+Among countries with at least ten samples, mean body spans only about half a point. Among the five largest origins, Colombia has the fullest body and Mexico the lightest. The extremes of the full table (Japan at the top, India at the bottom) have a single sample each.
+
+## Flavor and lot size by altitude class
+
+The course version summed the number of bags as a measure of trade volume. Bags weigh anything from 1 kg to 70 kg, so here the lot size is the number of bags times the bag weight. A few entries give the weight of the whole lot instead (for example 320 bags of "19200 kg", which is 320 × 60 kg), so a bag weight above 100 kg is read as the lot weight. A weight of 0 counts as missing.
+
+```{r kpi-altitude}
+coffee_dt[, bag_kg := fcase(str_detect(bag_weight, "kg"),  parse_number(bag_weight),
+                            str_detect(bag_weight, "lbs"), parse_number(bag_weight) * 0.4536,
+                            default = NA_real_)]
+coffee_dt[bag_kg == 0, bag_kg := NA_real_]
+coffee_dt[, lot_kg := fifelse(bag_kg > 100, bag_kg, number_of_bags * bag_kg)]
+
+coffee_dt[, .(n = .N, mean_flavor = round(mean(flavor), 3),
+              median_lot_kg = median(lot_kg, na.rm = TRUE),
+              total_tonnes = round(sum(lot_kg, na.rm = TRUE) / 1000)),
+          keyby = .(altitude_class)]
+
+coffee_dt[, .(n = .N, median_lot_kg = median(lot_kg, na.rm = TRUE)), keyby = .(top_country)]
+```
+
+SHB coffees have the highest mean flavor, and their median lot is far larger than in the lower classes. But lot size mostly reflects origin: most Colombian samples are SHB and come from large commercial lots, while most Mexican and Taiwanese samples are small. Lot size says little about altitude itself.
+
+# Conclusions
+
+- **Defects:** Mexico has by far the lowest share of low-defect (G-1) samples, at 55%. Every other large origin is at 77% or higher.
+- **Consistency:** higher grades have tighter attribute distributions. Below-specialty coffees fail on clean cup, uniformity and sweetness.
+- **Arabica vs. Robusta:** the large sweetness gap is an artifact of the two cupping forms. On the other attributes the species are within 0.3 points of each other.
+- **Origins:** the five largest origins have similar flavor and body (about 7.4–7.6). Brazil mostly dries its coffee, and Colombia, Guatemala and Mexico mostly wash it.
+- **Varieties:** the medians of the ten most common varieties lie within a quarter point of each other. Catimor and SL14 lead, but from small samples.
+- **Altitude:** Arabica totals rise about 0.7 points per doubling of altitude. Holding other factors fixed, only the highest class (SHB) clearly gains, by about 0.7 points.
+- **Processing:** its effects are tiny. Washed coffees are slightly sweeter (+0.12), and naturals have slightly more aftertaste (+0.1). Processing method explains about 1% of the total score.
+- **Cupping attributes:** the course version's R² of about 0.9 is mostly an identity, because the total is the sum of the attributes. In-sample criteria favor the model with squared terms (OLS1), but out of sample the plain linear model predicts better. Clean cup, uniformity and sweetness account for a third of the variance in total score.
+- **What explains quality:** origin, altitude, processing, variety, defects and moisture together explain about 18% of the variation on held-out samples. Country alone explains 13%.
+
+# Limitations and next steps
+
+- **Who submits samples.** CQI grades coffees that producers and traders choose to submit, so the data are not a random sample of coffee. A few origins dominate them: Mexico, Colombia, Guatemala and Brazil make up 55%.
+- **Missing values.** Altitude is missing or implausible for 20% of samples, variety for 17% and processing method for 13%.
+- **The cupper.** Scores come from individual cuppers, who are not identified. `in_country_partner` (the organization that ran the grading) is a rough proxy, but most partners work in a single country, so their effect is hard to separate from origin.
+- **Robusta.** There are only 28 Robusta samples, graded on a different form, so this report says little about Robusta.
+- **Next steps:** model cupper or partner effects with a mixed model, add the harvest year, and test the findings on CQI data collected after 2020.
+
+# Appendix A: Changes from the course version {#appendix-a-changes-from-the-course-version}
+
+| Issue in the course version | Consequence | This version |
+|---|---|---|
+| `theme_set()` ran before any package was loaded | The report knitted only on a machine whose `.Rprofile` loaded the tidyverse | Packages load first |
+| The altitude filter also dropped every sample with no altitude | 252 of the 1,339 samples (19%) left every analysis, including 71 of Hawaii's 73 | Implausible altitudes become missing (class "Unknown"); the samples stay |
+| A sample with every score at 0 stayed in | It alone raised OLS0's R² from 0.884 to 0.937 | Removed |
+| R² of about 0.94, read as a strong model | The total is the sum of ten attributes; with all ten, R² is 1 | Reported as an identity; replaced by an exact variance decomposition and a model of origin and processing factors |
+| A single train/test split without a random seed | Over 200 splits, OLS1's test MSE ranged from 0.4 to 23.6, depending on where the zero-score sample fell | Seeded, and averaged over 200 splits |
+| OLS1 chosen on in-sample adjusted R², AIC and BIC | Out of sample, the plain linear model OLS0 predicts better | Models compared on 200 held-out splits |
+| The conclusion reported an RMSE of 1.25, but the code computed MSE | The headline number was mislabeled | Both are reported |
+| Seven "SCAA" grade bands | The SCA protocol defines four classes | SCA classes |
+| Robusta's `sweetness` compared directly with Arabica's | Robusta's column is the Bitter/Sweet score of a different form | Flagged; attribute-level analyses use Arabica |
+| Text that did not match the output | The altitude chart's text described colors and dashed lines it did not use; "OLS2: squared and interaction terms" had no squared terms; KPI tables computed sample sizes, variety counts and bag totals but printed one column | Fixed |
+| Claims the data did not support | "Processing does not affect aftertaste" (ANOVA p < 0.001); "SL28 and SL14 are more stable" (their spreads are wider); "bag volume does not depend on altitude" (the bag totals were never shown) | Rewritten to match the output |
+
+The script [`audit/course_version_audit.R`](audit/course_version_audit.R) reproduces the course version's numbers and the measurements in this table.
+
+# Appendix B: Course reflection (June 2025)
+
+This section is translated from the reflection the course asked for.
+
+## Motivation
+
+Demand for coffee keeps growing. According to Global Information Inc.'s research report on the global coffee shop market, the market will grow from USD 96.1 billion in 2024 to USD 184.24 billion in 2033, a compound annual growth rate of 7.5%. Mordor Intelligence estimates the coffee market at USD 138.37 billion in 2025, reaching USD 174.25 billion by 2030 (4.72% a year). Both figures point to steady growth in the coffee industry.
+
+As a student, depending on caffeine is hard to avoid, yet I had never looked into how coffee quality is graded, how countries and species differ, or how altitude affects quality. These factors may shape a coffee's flavor, aroma and overall quality, and with them what consumers choose. So I analysed coffee-quality ratings to learn how country, species and altitude relate to quality. Next time I choose a coffee, I may not be an expert, but I will know a little more.
+
+## Highlights and disappointments
+
+Making this report was more frustrating than I expected. I was stuck on the linear regressions for more than a day. I wanted to know whether sweetness, acidity, aftertaste and the other scores depend on the processing method. But there are many methods (washed, natural, semi-washed, honey and more), and origin might matter too. For much of the project I had plenty of ideas but struggled to carry them out. That was the most disappointing part, and it is what I most want to improve.
+
+## Programming background
+
+In my first year, the Department of Quantitative Finance required a Python course. In the fall of my third year I took Statistical Data Analysis, a course the Institute of Statistics offers to undergraduates. It used R, but focused on reading output rather than writing code. I have also taught myself basic SQL.
+
+## R compared with those languages
+
+Honestly, I like R. It feels more intuitive than Python, perhaps because statisticians designed it: a few simple commands are enough to process data. I also think R's charts look much better than Python's. And I like being able to try code in the console before deciding whether it belongs in the main file; RStudio's interface is a real plus.
+
+## Using this course in the future
+
+I plan to continue in financial engineering or data science, though I have not decided which. Either way, analysing and interpreting data will be central. Besides applying what I learned here, I will keep studying PresTree, the course's mind-map notes, and look for material online to build on this foundation and strengthen my technical skills.
+
+## Functions used and how often
+
+The counts below are computed from this report's own code, so they stay accurate when the code changes.
+
+```{r function-usage, fig.height = 4.6}
+rmd_file  <- knitr::current_input(dir = TRUE)
+if (is.null(rmd_file)) rmd_file <- "coffee_quality.Rmd"   # when run outside knitting
+rmd_lines <- readLines(rmd_file, encoding = "UTF-8")
+fence     <- str_detect(rmd_lines, "^\\s*```")
+in_chunk  <- (cumsum(fence) %% 2 == 1) & !fence
+
+# leave out this chunk, which only does the counting
+this_start <- which(str_detect(rmd_lines, "^```\\{r function-usage"))
+this_end   <- this_start + which(str_detect(rmd_lines[-seq_len(this_start)], "^```\\s*$"))[1]
+in_chunk[this_start:this_end] <- FALSE
+
+code_text  <- paste(rmd_lines[in_chunk], collapse = "\n")
+parsed     <- parse(text = code_text, keep.source = TRUE)
+calls      <- with(getParseData(parsed), text[token == "SYMBOL_FUNCTION_CALL"])
+
+# aes() calls that map colour or fill
+count_aes_colour <- function(e) {
+  if (!is.call(e)) return(0)
+  args <- as.list(e)[-1]
+  here <- identical(e[[1]], quote(aes)) &&
+    any(names(args) %in% c("colour", "color", "col", "fill"))
+  here + sum(vapply(args, function(a) if (missing(a)) 0 else count_aes_colour(a), numeric(1)))
+}
+
+function_usage <- tibble(
+  func = c("group_by()", "mutate()/transmute()/summarise()", "select()/filter()/slice*()",
+           "across()", "pivot_longer()/pivot_wider()", "is.na()/complete.cases()/na.omit()",
+           "cut()", "geom_*()", "colour/fill mapped in aes()", "facet_*()", "scale_*()",
+           "patchwork (p1 / p2)", "base plot()", "factor helpers (fct_*, factor, reorder*)"),
+  n = c(sum(calls == "group_by"),
+        sum(calls %in% c("mutate", "transmute", "summarise", "summarize")),
+        sum(calls %in% c("select", "filter") | str_detect(calls, "^slice")),
+        sum(calls == "across"),
+        sum(calls %in% c("pivot_longer", "pivot_wider")),
+        sum(calls %in% c("is.na", "complete.cases", "na.omit")),
+        sum(calls == "cut"),
+        sum(str_starts(calls, "geom_")),
+        sum(vapply(as.list(parsed), count_aes_colour, numeric(1))),
+        sum(str_starts(calls, "facet_")),
+        sum(str_starts(calls, "scale_")),
+        str_count(code_text, "\\bp_\\w+\\s*/\\s*p_\\w+"),
+        sum(calls == "plot"),
+        sum(calls %in% c("factor", "reorder", "reorder_within") | str_starts(calls, "fct_")))
+)
+
+ggplot(function_usage, aes(n, fct_reorder(func, n))) +
+  geom_col(width = 0.65, fill = pal[["blue"]]) +
+  geom_text(aes(label = n), hjust = -0.3, size = 3.5, colour = ink[["primary"]]) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.08))) +
+  labs(x = "Calls in this report", y = NULL,
+       title = "Functions used in this report")
+```
+
+Q: Which functions, or combinations of functions, were most useful?<br>
+A: `group_by()` with `summarise()` or `mutate()`, and `facet_wrap()` with `reorder_within()` and `scale_x_reordered()`.
+
+## Effort by section
+
+```{r fig-effort, fig.height = 4}
+effort <- tibble(
+  section = factor(c("Summary", "Data cleaning", "EDA", "Regression", "KPI", "Conclusion"),
+                   levels = c("Summary", "Data cleaning", "EDA", "Regression", "KPI", "Conclusion")),
+  `My effort` = c(5, 10, 30, 30, 20, 5),
+  `Expected grading weight` = c(2, 10, 30, 30, 25, 3))
+
+effort |>
+  pivot_longer(-section, names_to = "measure", values_to = "percent") |>
+  ggplot(aes(section, percent, fill = measure)) +
+  geom_col(position = position_dodge(width = 0.75), width = 0.7) +
+  scale_fill_manual(values = c(`My effort` = pal[["blue"]], `Expected grading weight` = pal[["orange"]])) +
+  scale_y_continuous(labels = function(x) paste0(x, "%"), expand = expansion(mult = c(0, 0.05))) +
+  labs(x = NULL, y = "Share of the project", fill = NULL,
+       title = "Effort vs. expected grading weight, by section of the course version")
+```
+
+# Acknowledgements
+
+Special thanks to my instructor, Chair Professor Ching-Fan Chung. In class he used the example of thanking the driver when getting off a bus to say that he needs no thanks, but I hope he will accept mine anyway, for three things:
+
+1. His explanations of R were detailed and practical, and the homework never went beyond what he taught. Anyone who listened in class could finish it without too much effort, and it doubled as review.
+2. He kept updating the course materials, always adding more, so the whole semester felt rich.
+3. PresTree is a tool I marvelled at every time I used it. I often spent an hour or more reading through it, amazed at the work behind such a well-structured mind map. Thank you for the care and generosity in sharing it.
+
+# References
+
+- TidyTuesday, coffee ratings (7 July 2020): <https://github.com/rfordatascience/tidytuesday/tree/main/data/2020/2020-07-07>
+- James LeDoux, Coffee Quality Institute database scrape: <https://github.com/jldbc/coffee-quality-database>
+- Specialty Coffee Association, cupping protocols (total-score classes and the per-cup scoring of uniformity, clean cup and sweetness).
+- Global Information Inc., *Global Coffee Shops Market Research Report: Industry Analysis, Size, Share, Growth, Trends and Forecast 2025 to 2033* (in Chinese): <https://www.gii.tw/report/vmr1683596-global-coffee-shops-market-research-report.html>
+- Mordor Intelligence, *Coffee Market: Industry Analysis, Size & Forecast (2025–2030)*: <https://www.mordorintelligence.com/industry-reports/coffee-market>
+- Insinger Kaffee, "A complete guide to coffee-bean grades: grading standards and quality indicators by origin" (in Chinese): <https://www.insingerkaffee.com.tw/Article/Detail/14737>
+- GQ Taiwan, "Is pour-over always good coffee? How natural and washed differ: five things to know about pour-over" (in Chinese): <https://www.gq.com.tw/life/article/手沖咖啡-好咖啡>

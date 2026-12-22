@@ -1,0 +1,14 @@
+# R and RStudio
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+
+# knitting intermediates (the GitHub figures in coffee_quality_files/figure-gfm/ are kept)
+coffee_quality_files/figure-html/
+*_cache/
+*.knit.md
+*.utf8.md
+
+# macOS
+.DS_Store
