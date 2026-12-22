@@ -2,6 +2,8 @@
 
 Cupping scores of 1,338 coffees graded by the Coffee Quality Institute (CQI), analysed in R. How much do origin, altitude, processing method, variety and green-bean defects move a coffee's score?
 
+**[Read the full report online](https://lyun59.github.io/coffee-quality-drivers/)**, or the [GitHub version](coffee_quality.md) without the code.
+
 This started as my final project for an R data-analysis course at National Tsing Hua University (spring 2025), written in Chinese. Here I translate it, re-run every number, fix what does not hold, and add the analysis the question needed. The results:
 
 1. **Origin matters most, and most of quality is unexplained.** On held-out Arabica samples, country alone explains 13% of the variation in total score. Adding altitude, processing method, variety, defect count and moisture raises that to 18%.
@@ -79,7 +81,7 @@ Predicting the training mean for every sample gives an RMSE of 2.69 points.
 [`coffee_quality.Rmd`](coffee_quality.Rmd) renders to two versions of the same report:
 
 - [`coffee_quality.md`](coffee_quality.md): readable on GitHub, with the code hidden.
-- [`coffee_quality.html`](coffee_quality.html): the full report, with a floating table of contents and folded code. Download it to view.
+- [`coffee_quality.html`](coffee_quality.html): the full report, with a floating table of contents and folded code. [View it online](https://lyun59.github.io/coffee-quality-drivers/).
 
 Sections:
 
@@ -108,6 +110,7 @@ coffee_quality.html            full report: dark theme, folded code
 audit/course_version_audit.R   re-runs the course version as submitted and measures each problem
 data/coffee_ratings.csv        TidyTuesday coffee ratings, 7 July 2020
 style.css                      styling for the HTML report
+index.html, .nojekyll          GitHub Pages: index.html redirects to the report
 ```
 
 Rendering needs R (tested with 4.3), the packages below and pandoc, which ships with RStudio. From the repository root:
