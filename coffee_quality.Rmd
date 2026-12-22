@@ -850,7 +850,7 @@ ggplot(aftertaste_kpi, aes(mean_aftertaste, fct_reorder(processing, mean_afterta
                 width = 0, colour = blues[["550"]], linewidth = 0.6) +
   geom_point(colour = pal[["blue"]], size = 3) +
   labs(x = "Mean aftertaste (95% confidence interval)", y = NULL,
-       title = "Naturals have a slightly longer aftertaste than washed coffees",
+       title = "Naturals score slightly higher on aftertaste than washed coffees",
        subtitle = "Arabica samples by processing method")
 ```
 
@@ -1039,6 +1039,7 @@ effort <- tibble(
 
 effort |>
   pivot_longer(-section, names_to = "measure", values_to = "percent") |>
+  mutate(measure = factor(measure, levels = c("My effort", "Expected grading weight"))) |>
   ggplot(aes(section, percent, fill = measure)) +
   geom_col(position = position_dodge(width = 0.75), width = 0.7) +
   scale_fill_manual(values = c(`My effort` = pal[["blue"]], `Expected grading weight` = pal[["orange"]])) +
